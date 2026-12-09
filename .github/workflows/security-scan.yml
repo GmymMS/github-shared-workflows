@@ -74,6 +74,24 @@ jobs:
     timeout-minutes: 10
     if: ${{ inputs.run-trufflehog }}
     steps:
+      # Self-hosted runner dzieli JEDEN katalog roboczy na repo między wszystkie workflowy.
+      # Job z `sparse-checkout` (actions/checkout dokłada wtedy `--filter=blob:none`) zostawia
+      # tam częściowy klon: `remote.origin.promisor=true` + brakujące bloby. Kolejny checkout
+      # z `fetch-depth: 0` robi tylko `--unshallow` i `sparse-checkout disable` — konfiguracji
+      # promisora nie zdejmuje i brakujących blobów nie dociąga. TruffleHog klonuje potem to repo
+      # lokalnie (`git clone file://…`) z wyłączonym lazy fetchingiem i pada na „could not fetch
+      # <sha> from promisor remote … repository corruption”. Częściowego klonu nie da się
+      # „uzupełnić” zwykłym fetchem, więc go kasujemy — checkout niżej zrobi pełny klon od zera.
+      # Na runnerach GitHuba katalog jest świeży i krok nic nie robi.
+      - name: Remove partial clone left in the shared workspace
+        shell: bash
+        run: |
+          if [ -d .git ] && { git config --local --get remote.origin.promisor >/dev/null 2>&1 \
+               || git config --local --get remote.origin.partialclonefilter >/dev/null 2>&1; }; then
+            echo "::warning title=TruffleHog::Workspace holds a partial clone (promisor remote) — removing it before a full checkout."
+            find . -mindepth 1 -delete
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v5
         with:
