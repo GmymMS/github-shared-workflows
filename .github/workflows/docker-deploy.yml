@@ -146,6 +146,7 @@ jobs:
           password: ${{ secrets.GHCR_TOKEN }}
 
       - name: Build and push Docker image
+        id: build
         if: ${{ inputs.build }}
         # Węższy limit niż job: to TU zwisa push do rejestru, a reszta joba (deploy
         # na VPS, migracje, seed, health-check) ma zostać z zapasem czasu.
@@ -286,3 +287,57 @@ jobs:
             -d "{\"version\":\"${{ inputs.app-version }}\",\"projects\":[\"${{ inputs.sentry-project }}\"],\"ref\":\"$GITHUB_SHA\"}" \
             || echo "Sentry release API call failed — continuing"
           echo "Sentry release created: ${{ inputs.app-version }}"
+
+      # Sprzątanie na maszynie, która BUDUJE. „Prune old images” wyżej działa przez SSH na hoście
+      # wdrożenia; dopóki runner stał na tym samym VPS-ie, sprzątał przy okazji i po nim. Na osobnej
+      # maszynie CI nie sprząta nikt: 2026-12-28 dysk VPS-3 był zajęty w 97% (182 obrazy admio
+      # i 29 GB cache budowania).
+      #
+      # Na końcu joba, żeby nie opóźniać wdrożenia; `!cancelled()` + wynik builda, żeby sprzątał
+      # także po wdrożeniu, które padło już po zbudowaniu obrazu.
+      #
+      # Celowo BEZ `docker image prune -a` i `docker system prune`: runner może stać na maszynie
+      # z kontenerami produkcji, a te polecenia kasują obrazy innych aplikacji i obraz do rollbacku.
+      # `docker rmi` bez `-f` sam odmawia usunięcia obrazu, którego używa kontener.
+      - name: Prune old images and build cache on the runner
+        if: ${{ !cancelled() && inputs.build && steps.build.outcome == 'success' && runner.environment == 'self-hosted' }}
+        # Awaria sprzątania nie wywraca wdrożenia. Skrypt sam melduje ją jako ::warning::;
+        # `continue-on-error` łapie resztę (np. limit czasu kroku).
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ steps.tag.outputs.owner }}/${{ inputs.image-name }}
+          CURRENT_TAG: ${{ steps.tag.outputs.tag }}
+          KEEP: "20"
+          CACHE_MAX_AGE: 72h
+        run: |
+          set +e -uo pipefail
+          warn() { echo "::warning title=Sprzątanie runnera::$1"; }
+
+          # Tylko tagi sha-*, od najnowszego. `latest` i obrazy bez taga nie wchodzą na listę,
+          # a tag z tego przebiegu zostaje zawsze (ponowny build starego commita ma starą datę).
+          if tags=$(docker image ls "$IMAGE" --format '{{.CreatedAt}}|{{.Tag}}' \
+              | sort -r | awk -F'|' '$2 ~ /^sha-/ { print $2 }'); then
+            old=$(tail -n "+$((KEEP + 1))" <<< "$tags" | awk -v cur="$CURRENT_TAG" 'NF && $0 != cur')
+            removed=0
+            failed=""
+            for tag in $old; do
+              if timeout 60 docker rmi "$IMAGE:$tag" > /dev/null; then
+                removed=$((removed + 1))
+              else
+                failed="$failed $tag"
+              fi
+            done
+            echo "Usunięto tagów: $removed (zostaje $KEEP najnowszych sha-* i latest)."
+            [ -z "$failed" ] || warn "Nie udało się usunąć obrazów $IMAGE:$failed"
+          else
+            warn "Nie udało się wylistować obrazów $IMAGE — stare obrazy zostają na dysku."
+          fi
+
+          # `until` liczy się od OSTATNIEGO UŻYCIA wpisu, więc warstwy bieżących buildów zostają.
+          timeout 240 docker builder prune --force --filter "until=$CACHE_MAX_AGE" | tail -n 1
+          [ "${PIPESTATUS[0]}" -eq 0 ] || warn "docker builder prune nie powiódł się — cache budowania zostaje na dysku."
+
+          df -h / | tail -n 1
+          exit 0
